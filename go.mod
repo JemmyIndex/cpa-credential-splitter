@@ -1,3 +1,3 @@
-module cpa-credential-splitter
+module github.com/JemmyIndex/cpa-credential-splitter
 
 go 1.26
