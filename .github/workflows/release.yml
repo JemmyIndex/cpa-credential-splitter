@@ -1,0 +1,116 @@
+name: Publish CPA plugin
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/master'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: linux, arch: amd64, runner: ubuntu-22.04, ext: so}
+          - {os: linux, arch: arm64, runner: ubuntu-22.04-arm, ext: so}
+          - {os: darwin, arch: amd64, runner: macos-latest, ext: dylib}
+          - {os: darwin, arch: arm64, runner: macos-latest, ext: dylib}
+          - {os: windows, arch: amd64, runner: windows-latest, ext: dll}
+          - {os: windows, arch: arm64, runner: windows-11-arm, ext: dll}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Install Windows ARM64 C compiler
+        if: matrix.os == 'windows' && matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          /c/msys64/usr/bin/pacman.exe -S --noconfirm --needed mingw-w64-clang-aarch64-toolchain
+          echo "C:/msys64/clangarm64/bin" >> "$GITHUB_PATH"
+          echo "CC=C:/msys64/clangarm64/bin/clang" >> "$GITHUB_ENV"
+      - name: Test and build shared library
+        shell: bash
+        env:
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '1'
+        run: |
+          set -euo pipefail
+          if [[ "$GOOS/$GOARCH" == "linux/amd64" ]]; then
+            go vet ./...
+            go test -race ./...
+          fi
+          if [[ "$GOOS" == darwin ]]; then
+            export CC="clang -arch $(if [[ "$GOARCH" == amd64 ]]; then echo x86_64; else echo arm64; fi)"
+          fi
+          flags="-s -w"
+          if [[ "$GOOS" == windows ]]; then flags+=" -extldflags=-Wl,--export-all-symbols"; fi
+          go build -trimpath -buildmode=c-shared -ldflags="$flags" -o cpa-credential-splitter.${{ matrix.ext }} ./cmd/cpa-credential-splitter
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}_${{ matrix.arch }}
+          path: cpa-credential-splitter.${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Verify binaries, package and checksum all six archives
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^var pluginVersion = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' cmd/cpa-credential-splitter/main.go)
+          test -n "$version"
+          echo "TAG=v$version" >> "$GITHUB_ENV"
+          mkdir dist
+          for os in darwin linux windows; do
+            case "$os" in
+              darwin) ext=dylib ;;
+              linux) ext=so ;;
+              windows) ext=dll ;;
+            esac
+            for arch in amd64 arm64; do
+              lib="artifacts/${os}_${arch}/cpa-credential-splitter.$ext"
+              info=$(file -b "$lib")
+              echo "$lib $info"
+              case "$arch" in
+                amd64) grep -Eiq 'x86[-_]64' <<< "$info" ;;
+                arm64) grep -Eiq 'aarch64|arm64' <<< "$info" ;;
+              esac
+              grep -aq 'cliproxy_plugin_init' "$lib"
+              zip -j "dist/cpa-credential-splitter_${version}_${os}_${arch}.zip" "$lib"
+            done
+          done
+          cd dist
+          sha256sum *.zip > checksums.txt
+          sha256sum -c checksums.txt
+          for archive in *.zip; do unzip -t "$archive"; done
+      - name: Publish release from the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" dist/*.zip dist/checksums.txt --target "$GITHUB_SHA" \
+            --title "CPA Credential Importer $TAG" --notes-file - <<'NOTES'
+          Paste mixed text into **Plugins → Credential Import** in CPAMC, preview the extracted JSON objects, and save each credential through CPA. The preview shows account identifiers and skipped records. Partial imports report the failed record and confirmed filenames.
+
+          在 CPAMC 的 **插件 → Credential Import** 页面粘贴文本，预览拆分结果后导入 CPA。预览会显示账号标识和跳过的记录，导入中断时会列出失败序号及已保存的文件名。
+
+          Includes macOS, Linux and Windows builds for amd64 and arm64. Each ZIP contains the plugin library at the archive root. See checksums.txt for SHA-256 hashes.
+          NOTES
