@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"sort"
 	"strings"
 )
@@ -17,78 +16,131 @@ type Record struct {
 	Data  map[string]any
 }
 
-var sectionHeader = regexp.MustCompile(`(?m)^\s*第\s*(\d+)\s*张\s*$`)
-
-// ParseSections parses a string containing blocks such as "第1张" followed by
-// one JSON object. A single bare JSON object is accepted as well.
-func ParseSections(input string) ([]Record, error) {
-	input = strings.TrimSpace(input)
-	if input == "" {
+// ExtractJSON finds top-level JSON objects or arrays inside arbitrary text.
+// Arrays containing objects are flattened into individual import records.
+func ExtractJSON(input string) ([]Record, error) {
+	if strings.TrimSpace(input) == "" {
 		return nil, errors.New("input is empty")
 	}
 
-	matches := sectionHeader.FindAllStringSubmatchIndex(input, -1)
-	if len(matches) == 0 {
-		value, err := decodeObject(input)
+	var records []Record
+	for offset := 0; offset < len(input); {
+		start := nextJSONStart(input, offset)
+		if start < 0 {
+			break
+		}
+		end, err := balancedJSONEnd(input, start)
 		if err != nil {
-			return nil, fmt.Errorf("input is not a JSON object: %w", err)
+			return nil, fmt.Errorf("JSON near offset %d: %w", start, err)
 		}
-		return []Record{{Index: 1, Name: "credential-001.json", Data: value}}, nil
-	}
-
-	records := make([]Record, 0, len(matches))
-	seen := map[int]bool{}
-	for i, match := range matches {
-		indexStart, indexEnd := match[2], match[3]
-		index := 0
-		if _, err := fmt.Sscanf(input[indexStart:indexEnd], "%d", &index); err != nil || index < 1 {
-			return nil, fmt.Errorf("invalid section number near offset %d", indexStart)
-		}
-		if seen[index] {
-			return nil, fmt.Errorf("duplicate section number %d", index)
-		}
-		seen[index] = true
-
-		bodyStart := match[1]
-		bodyEnd := len(input)
-		if i+1 < len(matches) {
-			bodyEnd = matches[i+1][0]
-		}
-		value, err := decodeObject(input[bodyStart:bodyEnd])
+		value, err := decodeValue(input[start:end])
 		if err != nil {
-			return nil, fmt.Errorf("section %d: %w", index, err)
+			offset = start + 1
+			continue
 		}
-		records = append(records, Record{Index: index, Name: fmt.Sprintf("credential-%03d.json", index), Data: value})
+		objects, err := objectValues(value)
+		if err != nil {
+			return nil, fmt.Errorf("JSON near offset %d: %w", start, err)
+		}
+		for _, object := range objects {
+			records = append(records, Record{Index: len(records) + 1, Name: fmt.Sprintf("credential-%03d.json", len(records)+1), Data: object})
+		}
+		offset = end
 	}
-	sort.Slice(records, func(i, j int) bool { return records[i].Index < records[j].Index })
+	if len(records) == 0 {
+		return nil, errors.New("no JSON object or object array found")
+	}
 	return records, nil
 }
 
-func decodeObject(raw string) (map[string]any, error) {
-	raw = strings.TrimSpace(raw)
-	start := strings.IndexByte(raw, '{')
-	end := strings.LastIndexByte(raw, '}')
-	if start < 0 || end < start {
-		return nil, errors.New("JSON object not found")
+// ParseSections is retained for callers of the first version of the plugin.
+func ParseSections(input string) ([]Record, error) { return ExtractJSON(input) }
+
+func nextJSONStart(input string, offset int) int {
+	for i := offset; i < len(input); i++ {
+		if input[i] == '{' || input[i] == '[' {
+			return i
+		}
 	}
-	raw = raw[start : end+1]
+	return -1
+}
+
+func balancedJSONEnd(input string, start int) (int, error) {
+	stack := make([]byte, 0, 4)
+	inString, escaped := false, false
+	for i := start; i < len(input); i++ {
+		ch := input[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inString = true
+		case '{', '[':
+			stack = append(stack, ch)
+		case '}', ']':
+			if len(stack) == 0 || !matching(stack[len(stack)-1], ch) {
+				return 0, errors.New("unbalanced JSON delimiters")
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return i + 1, nil
+			}
+		}
+	}
+	return 0, errors.New("incomplete JSON value")
+}
+
+func matching(open, close byte) bool {
+	return (open == '{' && close == '}') || (open == '[' && close == ']')
+}
+
+func decodeValue(raw string) (any, error) {
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.UseNumber()
-	var value map[string]any
+	var value any
 	if err := decoder.Decode(&value); err != nil {
 		return nil, fmt.Errorf("invalid JSON: %w", err)
-	}
-	if value == nil {
-		return nil, errors.New("JSON value must be an object")
 	}
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
 		if err == nil {
-			return nil, errors.New("multiple JSON values in section")
+			return nil, errors.New("multiple JSON values")
 		}
 		return nil, fmt.Errorf("invalid trailing JSON: %w", err)
 	}
 	return value, nil
+}
+
+func objectValues(value any) ([]map[string]any, error) {
+	switch typed := value.(type) {
+	case map[string]any:
+		return []map[string]any{typed}, nil
+	case []any:
+		objects := make([]map[string]any, 0, len(typed))
+		for index, item := range typed {
+			object, ok := item.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("array item %d is not a JSON object", index+1)
+			}
+			objects = append(objects, object)
+		}
+		if len(objects) == 0 {
+			return nil, errors.New("JSON array is empty")
+		}
+		return objects, nil
+	default:
+		return nil, errors.New("JSON value must be an object or an array of objects")
+	}
 }
 
 var secretKeys = map[string]struct{}{
@@ -97,7 +149,6 @@ var secretKeys = map[string]struct{}{
 	"client_secret": {}, "password": {}, "secret": {},
 }
 
-// Redact returns a deep copy with credential material replaced by a marker.
 func Redact(value any) any {
 	switch typed := value.(type) {
 	case map[string]any:
@@ -138,9 +189,9 @@ func looksLikeBearerOrJWT(value string) bool {
 	return strings.HasPrefix(trimmed, "rt.") && len(trimmed) > 12
 }
 
+func Marshal(record Record) ([]byte, error) { return json.MarshalIndent(record.Data, "", "  ") }
 func MarshalRedacted(record Record) ([]byte, error) {
-	redacted := Redact(record.Data)
-	return json.MarshalIndent(redacted, "", "  ")
+	return json.MarshalIndent(Redact(record.Data), "", "  ")
 }
 
 func Summary(records []Record) []map[string]any {

@@ -3,5 +3,6 @@
 *.dylib
 *.h
 .upstream/
+.store/
 output/
 *.log

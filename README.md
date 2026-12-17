@@ -1,26 +1,26 @@
-# CPA Credential Splitter
+# CPA Credential Importer
 
 这是一个遵循 CLIProxyAPI（CPA）标准 C ABI 的 Go 动态库插件。
 
-## 做什么
+## 功能
 
-- 识别 `第1张`、`第2张` 这类分段标记。
-- 校验每一段是否包含 JSON 对象。
-- 输出按编号排序的脱敏摘要。
-- 可选地把脱敏 JSON 写入本地目录。
-- 默认不写磁盘，不调用 `host.auth.save`，不访问网络，也不上传凭证。
+- 从日志、Markdown、聊天文本、代码块、带编号的内容中提取 JSON 对象。
+- 支持连续 JSON 对象和“对象数组”，数组会拆成多个凭证文件。
+- 自动跳过普通文本和嵌套 JSON，保持每个顶层对象完整。
+- 可将原始 JSON 保存到 CPA 的本地认证目录。
+- 可选生成脱敏副本用于预览和排错。
 
-插件会替换 `access_token`、`refresh_token`、`id_token`、`api_key`、`authorization`、`cookie`、`password` 等敏感字段。JWT、Bearer token 和 `rt.` 形式的值也会被替换。
+插件不会把凭证发送到外部服务器。导入操作只通过 CPA 的本地 `host.auth.save` 回调执行。
 
 ## 构建
 
 ```powershell
 go test ./...
 $env:CGO_ENABLED = "1"
-go build -buildmode=c-shared -o cpa-credential-splitter.dll ./cmd/cpa-credential-splitter
+go build -buildmode=c-shared -ldflags "-X main.pluginVersion=0.2.0" -o cpa-credential-splitter.dll ./cmd/cpa-credential-splitter
 ```
 
-将生成的 DLL 放进 CPA 的插件目录，并把文件基名作为插件 ID。配置示例：
+将生成的动态库放进 CPA 的插件目录，并启用同名配置：
 
 ```yaml
 plugins:
@@ -32,22 +32,30 @@ plugins:
       priority: 1
 ```
 
-## 使用
+## 管理页面
 
 资源地址为 `/v0/resource/plugins/cpa-credential-splitter/split`。
 
-提交 JSON：
+提交 JSON 时，`text` 可以是任意混杂文本：
 
 ```json
 {
-  "text": "第1张\n{\"type\":\"codex\",\"access_token\":\"placeholder\"}",
+  "text": "日志前缀 [{\"type\":\"codex\",\"email\":\"a@example.com\"},{\"type\":\"codex\",\"email\":\"b@example.com\"}] 日志后缀",
+  "import": true,
   "write_files": true,
-  "output_dir": "C:\\temp\\cpa-redacted"
+  "output_dir": "C:\\temp\\cpa-preview"
 }
 ```
 
-响应只包含字段摘要和脱敏文件路径。插件刻意不提供认证上传功能，避免把 live access token 或 refresh token 写入 CPA 或 GitHub。
+参数说明：
 
-## 安全提醒
+- `text` 必填。支持对象、对象数组、连续对象和包含这些内容的任意文本。
+- `import` 可选。设为 `true` 后逐条调用 CPA 的本地认证保存回调。
+- `write_files` 可选。设为 `true` 后写出脱敏预览文件。
+- `output_dir` 在 `write_files=true` 时必填。
 
-你之前粘贴的内容包含真实 OAuth 凭证。请立即在对应服务中撤销并重新登录，且不要把原始文本加入 Git、日志、Issue 或 Pull Request。
+响应会列出提取数量、字段摘要、成功导入的文件名和脱敏预览文件路径。
+
+## 插件商店
+
+本插件已按 CPA 插件商店 schema v2 的布局准备发布文件。商店发布需要公开仓库、六个平台动态库构建和插件级版本 tag。完成商店审核后，CPA 的插件商店源才会显示该插件。

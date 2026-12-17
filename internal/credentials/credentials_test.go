@@ -2,31 +2,44 @@ package credentials
 
 import "testing"
 
-func TestParseSectionsAndSort(t *testing.T) {
-	input := "第2张\n{\"type\":\"codex\",\"access_token\":\"eyJabc.def.ghi\"}\n\n第1张\n{\"type\":\"codex\",\"refresh_token\":\"rt.1234567890123\"}"
-	records, err := ParseSections(input)
+func TestExtractJSONFromMixedText(t *testing.T) {
+	input := "header 第1张 >>> {\"type\":\"codex\",\"email\":\"one@example.com\"} footer {\"type\":\"codex\",\"email\":\"two@example.com\"}"
+	records, err := ExtractJSON(input)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(records) != 2 || records[0].Index != 1 || records[1].Index != 2 {
 		t.Fatalf("unexpected records: %#v", records)
 	}
-	redacted := Redact(records[0].Data).(map[string]any)
-	if redacted["refresh_token"] != "[REDACTED]" {
-		t.Fatalf("refresh token was not redacted: %#v", redacted)
-	}
 }
 
-func TestParseSingleObject(t *testing.T) {
-	records, err := ParseSections("prefix {\"type\":\"codex\",\"email\":\"demo@example.com\"} suffix")
-	if err != nil || len(records) != 1 || records[0].Index != 1 {
+func TestExtractJSONArray(t *testing.T) {
+	records, err := ExtractJSON("prefix [{\"type\":\"codex\"},{\"type\":\"codex\"}] suffix")
+	if err != nil || len(records) != 2 {
 		t.Fatalf("unexpected result: %#v, %v", records, err)
 	}
 }
 
-func TestRejectDuplicateSection(t *testing.T) {
-	_, err := ParseSections("第1张\n{}\n第1张\n{}")
-	if err == nil {
-		t.Fatal("expected duplicate section error")
+func TestNestedObjectIsNotDuplicated(t *testing.T) {
+	records, err := ExtractJSON("log {\"outer\":{\"type\":\"codex\"}} tail")
+	if err != nil || len(records) != 1 {
+		t.Fatalf("unexpected result: %#v, %v", records, err)
+	}
+}
+
+func TestRedact(t *testing.T) {
+	records, err := ExtractJSON("{\"access_token\":\"eyJabc.def.ghi\",\"email\":\"demo@example.com\"}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	redacted := Redact(records[0].Data).(map[string]any)
+	if redacted["access_token"] != "[REDACTED]" || redacted["email"] != "demo@example.com" {
+		t.Fatalf("unexpected redaction: %#v", redacted)
+	}
+}
+
+func TestRejectNonObjectArray(t *testing.T) {
+	if _, err := ExtractJSON("[1, 2]"); err == nil {
+		t.Fatal("expected non-object array error")
 	}
 }

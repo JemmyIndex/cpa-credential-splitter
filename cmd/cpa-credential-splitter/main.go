@@ -5,7 +5,9 @@ package main
 #include <stdlib.h>
 
 typedef struct { void* ptr; size_t len; } cliproxy_buffer;
-typedef struct { uint32_t abi_version; void* host_ctx; void* call; void* free_buffer; } cliproxy_host_api;
+typedef int (*cliproxy_host_call_fn)(void*, const char*, const uint8_t*, size_t, cliproxy_buffer*);
+typedef void (*cliproxy_host_free_fn)(void*, size_t);
+typedef struct { uint32_t abi_version; void* host_ctx; cliproxy_host_call_fn call; cliproxy_host_free_fn free_buffer; } cliproxy_host_api;
 typedef int (*cliproxy_plugin_call_fn)(char*, uint8_t*, size_t, cliproxy_buffer*);
 typedef void (*cliproxy_plugin_free_fn)(void*, size_t);
 typedef void (*cliproxy_plugin_shutdown_fn)(void);
@@ -13,6 +15,16 @@ typedef struct { uint32_t abi_version; cliproxy_plugin_call_fn call; cliproxy_pl
 extern int cliproxyPluginCall(char*, uint8_t*, size_t, cliproxy_buffer*);
 extern void cliproxyPluginFree(void*, size_t);
 extern void cliproxyPluginShutdown(void);
+
+static const cliproxy_host_api* stored_host;
+static void store_host_api(const cliproxy_host_api* host) { stored_host = host; }
+static int call_host_api(const char* method, const uint8_t* request, size_t request_len, cliproxy_buffer* response) {
+    if (stored_host == NULL || stored_host->call == NULL) { return 1; }
+    return stored_host->call(stored_host->host_ctx, method, request, request_len, response);
+}
+static void free_host_buffer(void* ptr, size_t len) {
+    if (stored_host != NULL && stored_host->free_buffer != NULL && ptr != NULL) { stored_host->free_buffer(ptr, len); }
+}
 */
 import "C"
 
@@ -34,6 +46,8 @@ const (
 	resourcePath = "/split"
 	abiVersion   = 1
 )
+
+var pluginVersion = "0.2.0"
 
 type envelope struct {
 	OK     bool            `json:"ok"`
@@ -83,22 +97,24 @@ type splitRequest struct {
 	Text       string `json:"text"`
 	OutputDir  string `json:"output_dir,omitempty"`
 	WriteFiles bool   `json:"write_files,omitempty"`
+	Import     bool   `json:"import,omitempty"`
 }
 type splitResult struct {
-	Count          int              `json:"count"`
-	Records        []map[string]any `json:"records"`
-	Files          []string         `json:"files,omitempty"`
-	UploadDisabled bool             `json:"upload_disabled"`
-	Notice         string           `json:"notice"`
+	Count    int              `json:"count"`
+	Records  []map[string]any `json:"records"`
+	Files    []string         `json:"files,omitempty"`
+	Imported []string         `json:"imported,omitempty"`
+	Notice   string           `json:"notice"`
 }
 
 func main() {}
 
 //export cliproxy_plugin_init
-func cliproxy_plugin_init(_ *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
+func cliproxy_plugin_init(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
 	if plugin == nil {
 		return 1
 	}
+	C.store_host_api(host)
 	plugin.abi_version = C.uint32_t(abiVersion)
 	plugin.call = C.cliproxy_plugin_call_fn(C.cliproxyPluginCall)
 	plugin.free_buffer = C.cliproxy_plugin_free_fn(C.cliproxyPluginFree)
@@ -142,9 +158,9 @@ func cliproxyPluginShutdown() {}
 func handleMethod(method string, request []byte) ([]byte, error) {
 	switch method {
 	case "plugin.register", "plugin.reconfigure":
-		return okEnvelope(registration{SchemaVersion: 1, Metadata: metadata{Name: pluginName, Version: "0.1.0", Author: "local", GitHubRepository: "", ConfigFields: []any{}}, Capabilities: capabilities{ManagementAPI: true}})
+		return okEnvelope(registration{SchemaVersion: 1, Metadata: metadata{Name: pluginName, Version: pluginVersion, Author: "JemmyIndex", GitHubRepository: "https://github.com/JemmyIndex/cpa-credential-splitter", ConfigFields: []any{}}, Capabilities: capabilities{ManagementAPI: true}})
 	case "management.register":
-		return okEnvelope(managementRegistration{Resources: []managementResource{{Path: resourcePath, Menu: "Credential Splitter", Description: "Splits labeled JSON blocks and returns a redacted local package. It never uploads credentials."}}})
+		return okEnvelope(managementRegistration{Resources: []managementResource{{Path: resourcePath, Menu: "Credential Import", Description: "Extracts JSON credentials from mixed text and optionally imports them into CPA's local auth directory."}}})
 	case "management.handle":
 		return handleManagement(request)
 	default:
@@ -170,7 +186,7 @@ func handleManagement(raw []byte) ([]byte, error) {
 	if err != nil {
 		return okEnvelope(jsonResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}))
 	}
-	result := splitResult{Count: len(records), Records: credentials.Summary(records), UploadDisabled: true, Notice: "Only redacted local output is supported. Credential upload is intentionally disabled."}
+	result := splitResult{Count: len(records), Records: credentials.Summary(records), Notice: "Credentials are imported only when import=true. No external upload is performed."}
 	if input.WriteFiles {
 		if strings.TrimSpace(input.OutputDir) == "" {
 			return okEnvelope(jsonResponse(http.StatusBadRequest, map[string]any{"error": "output_dir is required when write_files=true"}))
@@ -180,6 +196,13 @@ func handleManagement(raw []byte) ([]byte, error) {
 			return okEnvelope(jsonResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}))
 		}
 		result.Files = files
+	}
+	if input.Import {
+		imported, err := importRecords(records)
+		if err != nil {
+			return okEnvelope(jsonResponse(http.StatusBadRequest, map[string]any{"error": err.Error()}))
+		}
+		result.Imported = imported
 	}
 	return okEnvelope(jsonResponse(http.StatusOK, result))
 }
@@ -201,8 +224,86 @@ func requestOptions(req managementRequest) (splitRequest, error) {
 		if raw := strings.TrimSpace(req.Query.Get("write_files")); raw != "" {
 			input.WriteFiles = strings.EqualFold(raw, "true") || raw == "1"
 		}
+		if raw := strings.TrimSpace(req.Query.Get("import")); raw != "" {
+			input.Import = strings.EqualFold(raw, "true") || raw == "1"
+		}
 	}
 	return input, nil
+}
+
+type hostAuthSaveRequest struct {
+	Name string          `json:"name"`
+	JSON json.RawMessage `json:"json"`
+}
+
+func importRecords(records []credentials.Record) ([]string, error) {
+	imported := make([]string, 0, len(records))
+	for _, record := range records {
+		raw, err := credentials.Marshal(record)
+		if err != nil {
+			return nil, fmt.Errorf("marshal section %d: %w", record.Index, err)
+		}
+		result, err := callHost("host.auth.save", hostAuthSaveRequest{Name: record.Name, JSON: raw})
+		if err != nil {
+			return nil, fmt.Errorf("import section %d: %w", record.Index, err)
+		}
+		var saved struct {
+			Name string `json:"name"`
+		}
+		if len(result) > 0 {
+			_ = json.Unmarshal(result, &saved)
+		}
+		if saved.Name != "" {
+			imported = append(imported, saved.Name)
+		} else {
+			imported = append(imported, record.Name)
+		}
+	}
+	return imported, nil
+}
+
+func callHost(method string, payload any) (json.RawMessage, error) {
+	rawPayload, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal host callback: %w", err)
+	}
+	cMethod := C.CString(method)
+	defer C.free(unsafe.Pointer(cMethod))
+	var response C.cliproxy_buffer
+	var requestPtr *C.uint8_t
+	if len(rawPayload) > 0 {
+		ptr := C.CBytes(rawPayload)
+		if ptr == nil {
+			return nil, fmt.Errorf("allocate host callback payload")
+		}
+		defer C.free(ptr)
+		requestPtr = (*C.uint8_t)(ptr)
+	}
+	callCode := C.call_host_api(cMethod, requestPtr, C.size_t(len(rawPayload)), &response)
+	var rawResponse []byte
+	if response.ptr != nil && response.len > 0 {
+		rawResponse = C.GoBytes(response.ptr, C.int(response.len))
+	}
+	if response.ptr != nil {
+		C.free_host_buffer(response.ptr, response.len)
+	}
+	if len(rawResponse) == 0 {
+		return nil, fmt.Errorf("host callback returned no response, code=%d", int(callCode))
+	}
+	var env envelope
+	if err := json.Unmarshal(rawResponse, &env); err != nil {
+		return nil, fmt.Errorf("decode host callback response: %w", err)
+	}
+	if !env.OK {
+		if env.Error != nil {
+			return nil, fmt.Errorf("%s: %s", env.Error.Code, env.Error.Message)
+		}
+		return nil, fmt.Errorf("host callback failed")
+	}
+	if callCode != 0 {
+		return nil, fmt.Errorf("host callback returned code=%d", int(callCode))
+	}
+	return env.Result, nil
 }
 
 func writeRedactedFiles(dir string, records []credentials.Record) ([]string, error) {
@@ -237,7 +338,7 @@ func htmlResponse(status int, body []byte) managementResponse {
 }
 
 func usagePage() []byte {
-	return []byte("<!doctype html><meta charset=utf-8><title>CPA Credential Splitter</title><h1>CPA Credential Splitter</h1><p>POST JSON to this resource with a <code>text</code> field containing labeled JSON blocks such as 第1张.</p><p>The plugin validates and redacts credential material locally. It never uploads or saves live credentials.</p>")
+	return []byte("<!doctype html><meta charset=utf-8><title>CPA Credential Importer</title><h1>CPA Credential Importer</h1><p>POST JSON with a <code>text</code> field. The text may contain JSON objects, object arrays, code fences, labels, or surrounding log text.</p><p>Set <code>import=true</code> to save extracted objects through CPA's local auth callback. Set <code>write_files=true</code> for redacted previews.</p>")
 }
 
 func okEnvelope(value any) ([]byte, error) {
