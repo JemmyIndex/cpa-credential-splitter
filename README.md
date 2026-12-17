@@ -1,82 +1,48 @@
 # CPA Credential Importer
 
+[中文](#中文) · [English](#english)
+
 ## 中文
 
-从日志、Markdown、代码块、聊天文本和其他混杂内容中提取 JSON 凭证对象或对象数组，并可将结果导入 CPA 的本地认证目录。
+在 CPAMC 的独立插件页面中粘贴包含凭证的文本，预览拆分结果，然后将每条记录保存为一个 CPA 认证文件。所有操作都可以在浏览器中完成，文本由当前 CPA 实例解析。
 
-### 功能
+### 使用步骤
 
-- 提取 JSON 对象和对象数组
-- 支持连续 JSON、代码块、编号文本和前后缀内容
-- 自动忽略普通文本与嵌套对象
-- 使用 `import=true` 导入 CPA 本地认证目录
-- 使用 `write_files=true` 生成脱敏预览文件
+1. 安装并启用 `cpa-credential-splitter` 后，在 CPAMC 左侧的 **插件** 分组中点击 **Credential Import**。页面标题为 **认证文件导入 / Credential Importer**。
+2. 输入 **CPA 管理密钥**，再将整段文本粘贴到下方的文本框。
+3. 点击 **预览拆分 / Preview**，核对记录数量和每条记录的字段名。预览不会保存文件，也不会验证凭证是否有效。
+4. 点击 **导入 CPA / Import to CPA**。成功后，页面显示已保存的文件名，并清空两个输入框。打开 **认证文件** 即可查看结果。
 
-### 构建
+支持单个 JSON 对象、多个连续对象、对象数组，以及夹在编号、日志或 Markdown 代码块中的 JSON。无需添加“第 1 张”之类的标记。普通 JSON 对象也会被识别，若预览中出现无关记录，请删去对应内容后再次预览。
 
-```powershell
-go test ./...
-$env:CGO_ENABLED = "1"
-go build -buildmode=c-shared -ldflags "-X main.pluginVersion=0.2.0" -o cpa-credential-splitter.dll ./cmd/cpa-credential-splitter
-```
-
-将生成的动态库放进 CPA 插件目录：
-
-```yaml
-plugins:
-  enabled: true
-  dir: "plugins"
-  configs:
-    cpa-credential-splitter:
-      enabled: true
-      priority: 1
-```
-
-### 管理资源
-
-资源地址为 `/v0/resource/plugins/cpa-credential-splitter/split`。
-
-请求示例：
-
-```json
-{
-  "text": "日志前缀 [{\"type\":\"codex\"},{\"type\":\"codex\"}] 日志后缀",
-  "import": true,
-  "write_files": true,
-  "output_dir": "C:\\temp\\cpa-preview"
-}
-```
-
-参数说明：
-
-- `text` 必填，可以是包含 JSON 的任意文本
-- `import` 可选，设为 `true` 后调用 CPA 本地认证保存回调
-- `write_files` 可选，设为 `true` 后写出脱敏预览文件
-- `output_dir` 在 `write_files=true` 时必填
-
-插件不会访问外部上传接口。导入只通过 CPA 本地 `host.auth.save` 回调执行。
+如果导入中途失败，已保存的文件会保留。请先在 **认证文件** 中核对，只重试剩余记录。
 
 ## English
 
-Extracts JSON credential objects or arrays of objects from logs, Markdown, code blocks, chat text, and other mixed content. Extracted records can be imported into CPA's local auth directory.
+Paste text into the standalone CPAMC plugin page, preview the extracted records, and save each record as a separate CPA auth file. You can do this from your browser. Your CPA instance parses the text.
 
-### Features
+### How to use
 
-- Extracts JSON objects and arrays of objects
-- Supports concatenated JSON, code blocks, numbered text, and surrounding content
-- Ignores ordinary text and nested objects
-- Imports into CPA local auth storage with `import=true`
-- Writes redacted preview files with `write_files=true`
+1. Install and enable `cpa-credential-splitter`. In the CPAMC sidebar, click **Credential Import** under **Plugins**. The page title is **认证文件导入 / Credential Importer**.
+2. Enter your **CPA management key** and paste the full text into the box below it.
+3. Click **预览拆分 / Preview** to check the record count and field names. Preview does not save files or verify credential validity.
+4. Click **导入 CPA / Import to CPA**. On success, the page lists the saved filenames and clears both fields. Open **Auth Files** to see the results.
 
-### Build
+The plugin recognizes individual JSON objects, adjacent objects, arrays of objects, and JSON surrounded by labels, logs, or Markdown fences. Numbering is optional. Unrelated JSON objects may also appear in the preview. Remove those from the input and preview again before importing.
 
-```powershell
+If an import stops partway through, earlier files remain saved. Check **Auth Files** and retry only the remaining records.
+
+<details>
+<summary>从源码构建 · Build from source</summary>
+
+在 Windows 上使用 Go 1.26 和 GCC 构建，然后将 DLL 放入 CPA 插件目录并启用同名插件。
+
+On Windows, build with Go 1.26 and GCC, then place the DLL in the CPA plugin directory and enable the plugin.
+
+```sh
 go test ./...
-$env:CGO_ENABLED = "1"
-go build -buildmode=c-shared -ldflags "-X main.pluginVersion=0.2.0" -o cpa-credential-splitter.dll ./cmd/cpa-credential-splitter
+go build -buildmode=c-shared -o cpa-credential-splitter.dll ./cmd/cpa-credential-splitter
 ```
-
-Place the generated dynamic library in the CPA plugin directory:
 
 ```yaml
 plugins:
@@ -88,26 +54,4 @@ plugins:
       priority: 1
 ```
 
-### Management resource
-
-The resource path is `/v0/resource/plugins/cpa-credential-splitter/split`.
-
-Example request:
-
-```json
-{
-  "text": "log prefix [{\"type\":\"codex\"},{\"type\":\"codex\"}] log suffix",
-  "import": true,
-  "write_files": true,
-  "output_dir": "C:\\temp\\cpa-preview"
-}
-```
-
-Parameters:
-
-- `text` is required and may contain JSON inside arbitrary text
-- `import` is optional and calls CPA's local auth save callback when `true`
-- `write_files` is optional and writes redacted preview files when `true`
-- `output_dir` is required when `write_files=true`
-
-The plugin does not use external upload endpoints. Imports use CPA's local `host.auth.save` callback.
+</details>
