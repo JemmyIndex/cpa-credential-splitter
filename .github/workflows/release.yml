@@ -15,8 +15,8 @@ jobs:
         include:
           - {os: linux, arch: amd64, runner: ubuntu-22.04, ext: so}
           - {os: linux, arch: arm64, runner: ubuntu-22.04-arm, ext: so}
-          - {os: darwin, arch: amd64, runner: macos-latest, ext: dylib}
-          - {os: darwin, arch: arm64, runner: macos-latest, ext: dylib}
+          - {os: darwin, arch: amd64, runner: macos-15-intel, ext: dylib}
+          - {os: darwin, arch: arm64, runner: macos-15, ext: dylib}
           - {os: windows, arch: amd64, runner: windows-latest, ext: dll}
           - {os: windows, arch: arm64, runner: windows-11-arm, ext: dll}
     runs-on: ${{ matrix.runner }}
@@ -47,9 +47,6 @@ jobs:
           if [[ "$GOOS/$GOARCH" == "linux/amd64" ]]; then
             go vet ./...
             go test -race ./...
-          fi
-          if [[ "$GOOS" == darwin ]]; then
-            export CC="clang -arch $(if [[ "$GOARCH" == amd64 ]]; then echo x86_64; else echo arm64; fi)"
           fi
           flags="-s -w"
           if [[ "$GOOS" == windows ]]; then flags+=" -extldflags=-Wl,--export-all-symbols"; fi
